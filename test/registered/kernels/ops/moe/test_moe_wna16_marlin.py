@@ -1375,13 +1375,13 @@ def _mxfp8_moe_weights(e: int, n: int, k: int):
     return quantized.reshape(e, n, k), (exponent + 127).to(torch.uint8), reference
 
 
-def _mxfp8_marlin_experts(e: int, k: int, n: int):
-    """Gated MXFP8 experts prepared for Marlin, with float32 w13 and w2 references."""
+def _mxfp8_marlin_experts(e: int, k: int, n: int, gate_up_slices: int = 2):
+    """MXFP8 experts prepared for Marlin with float32 w13/w2 references."""
     from sglang.srt.layers.quantization.marlin_utils_fp8 import (
         prepare_moe_mxfp8_layer_for_marlin,
     )
 
-    w13, s13, ref13 = _mxfp8_moe_weights(e, 2 * n, k)
+    w13, s13, ref13 = _mxfp8_moe_weights(e, gate_up_slices * n, k)
     w2, s2, ref2 = _mxfp8_moe_weights(e, k, n)
     layer = torch.nn.Module()
     layer.w13_weight = torch.nn.Parameter(w13, requires_grad=False)
@@ -1489,6 +1489,99 @@ def test_fused_marlin_moe_mxfp8_router_weight_placement(
     assert relative_error < 0.01
     route_error = (output.float() - expected).norm(dim=-1) / expected.norm(dim=-1)
     assert route_error.max() < 0.02
+
+
+@pytest.mark.parametrize("m", [1, 73])
+def test_fused_marlin_moe_mxfp8_without_gate(m):
+    torch.manual_seed(0)
+    e, topk, k, n = 8, 2, 256, 128
+    layer, ref13, ref2 = _mxfp8_marlin_experts(e, k, n, gate_up_slices=1)
+    assert layer.w13_weight.shape == (e, k // 16, 4 * n)
+    assert layer.w13_weight_scale.shape == (e, k // 32, n)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    logits = torch.randn(m, e, device="cuda", dtype=torch.bfloat16)
+    weights, ids = torch.topk(logits.float().softmax(-1), topk)
+    output = fused_marlin_moe(
+        hidden_states=x,
+        w1=layer.w13_weight,
+        w2=layer.w2_weight,
+        w1_scale=layer.w13_weight_scale,
+        w2_scale=layer.w2_weight_scale,
+        gating_output=logits,
+        topk_weights=weights,
+        topk_ids=ids.to(torch.int32),
+        num_bits=8,
+        activation="relu2",
+        is_gated=False,
+    )
+    up = torch.einsum("mk,mrnk->mrn", x.float(), ref13[ids]).bfloat16().float()
+    act = torch.square(torch.relu(up))
+    routes = torch.einsum("mrn,mrkn->mrk", act.bfloat16().float(), ref2[ids])
+    expected = (routes * weights[..., None]).sum(1)
+    relative_error = (output.float() - expected).norm() / expected.norm()
+    assert relative_error < 0.01
+
+
+def _fp8_block_marlin_experts(e: int, k: int, n: int):
+    """Gated 128x128-block FP8 experts prepared for Marlin with float32 references."""
+    from sglang.srt.layers.quantization.marlin_utils_fp8 import (
+        prepare_moe_fp8_layer_for_marlin,
+    )
+
+    def quantize(rows: int, cols: int):
+        weight = torch.randn(e, rows, cols, device="cuda") / 16
+        blocks = weight.view(e, rows // 128, 128, cols // 128, 128)
+        scale = blocks.abs().amax(dim=(2, 4)) / 448
+        quantized = (blocks / scale[:, :, None, :, None]).to(torch.float8_e4m3fn)
+        reference = quantized.float() * scale[:, :, None, :, None]
+        return (
+            quantized.reshape(e, rows, cols),
+            scale,
+            reference.reshape(e, rows, cols),
+        )
+
+    w13, s13, ref13 = quantize(2 * n, k)
+    w2, s2, ref2 = quantize(k, n)
+    layer = torch.nn.Module()
+    layer.w13_weight = torch.nn.Parameter(w13, requires_grad=False)
+    layer.w2_weight = torch.nn.Parameter(w2, requires_grad=False)
+    layer.w13_weight_scale_inv = torch.nn.Parameter(s13, requires_grad=False)
+    layer.w2_weight_scale_inv = torch.nn.Parameter(s2, requires_grad=False)
+    prepare_moe_fp8_layer_for_marlin(layer, [128, 128], torch.bfloat16)
+    return layer, ref13, ref2
+
+
+@pytest.mark.parametrize("m", [1, 73])
+def test_fused_marlin_moe_fp8_block_keeps_small_products(m):
+    """One 128-wide K block falls back to 32-wide groups so tiny products do not underflow."""
+    torch.manual_seed(0)
+    e, topk, k, n = 8, 2, 256, 128
+    layer, ref13, ref2 = _fp8_block_marlin_experts(e, k, n)
+    assert layer.w13_weight_scale.shape == (e, k // 32, 2 * n)
+    assert layer.w2_weight_scale.shape == (e, n // 32, k)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 2.0**-20
+    logits = torch.randn(m, e, device="cuda", dtype=torch.bfloat16)
+    weights, ids = torch.topk(logits.float().softmax(-1), topk)
+    output = fused_marlin_moe(
+        hidden_states=x,
+        w1=layer.w13_weight,
+        w2=layer.w2_weight,
+        w1_scale=layer.w13_weight_scale,
+        w2_scale=layer.w2_weight_scale,
+        gating_output=logits,
+        topk_weights=weights,
+        topk_ids=ids.to(torch.int32),
+        num_bits=8,
+        quant_type_id=scalar_types.float8_e4m3fn.id,
+    )
+    gate_up = torch.einsum("mk,mrnk->mrn", x.float(), ref13[ids])
+    gate, up = gate_up.bfloat16().float().chunk(2, dim=-1)
+    act = (torch.nn.functional.silu(gate) * up).bfloat16().float()
+    routes = torch.einsum("mrn,mrkn->mrk", act, ref2[ids])
+    expected = (routes * weights[..., None]).sum(1)
+    relative_error = (output.float() - expected).norm() / expected.norm()
+    # These experts land near 1% (up to 1.1% over seeds); one K group gives 100%.
+    assert relative_error < 0.02
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
