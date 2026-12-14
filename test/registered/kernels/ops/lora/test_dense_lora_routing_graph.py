@@ -196,6 +196,127 @@ def test_dense_moe_token_route_reuse_graph_replay(overlap, moe_first):
         torch.testing.assert_close(delta.float(), expected_delta, atol=0.005, rtol=0.04)
 
 
+def test_bounded_replay_uses_live_tail_rows_and_padding():
+    from sglang.srt.layers.attention.deepseek_v4_backend import (
+        SWA_WINDOW,
+        LateLayerTail,
+    )
+    from sglang.srt.model_executor.forward_context import (
+        ForwardContext,
+        forward_context,
+    )
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        eager_on_graph,
+        enable_breakable_cuda_graph,
+    )
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+        set_tc_piecewise_forward_context,
+    )
+    from sglang.srt.models import deepseek_v4
+
+    device = torch.device("cuda")
+    capacity = 2 * SWA_WINDOW
+    backend = TritonV2LoRABackend(4, device)
+    runner = backend.runner
+    full = backend._new_batch(2, 2 * capacity, graph=True)
+    backend.batch_info = full
+    slots = full.token_slots
+    _bind(runner, slots, graph_mode=True, prefill=True)
+
+    # Only the metadata switch is needed here. LoRA routing and BCG are real.
+    class TailBackend:
+        forward_metadata = None
+
+        def prefill_graph_enter_late_layer_tail(self, batch):
+            self.forward_metadata = batch.tail_metadata
+
+        def prefill_graph_exit_late_layer_tail(self, batch):
+            self.forward_metadata = None
+
+    attn = TailBackend()
+    # Both buckets share all persistent buffers. In the smaller one the tail
+    # has the same shape as the full input, even when it contains padding.
+    indices = torch.arange(capacity, device=device)
+    scatter = indices.clone()
+
+    def refresh(bucket, first, second, short):
+        full.num_tokens = bucket
+        runner.set_num_tokens(bucket)
+        # A long request followed by one that fits in the window.
+        slots[: bucket - short].fill_(first)
+        slots[bucket - short : bucket].fill_(second)
+        live = SWA_WINDOW + short
+        indices[:live].copy_(torch.arange(bucket - live, bucket, device=device))
+        indices[live:].zero_()
+        scatter.copy_(indices)
+        scatter[live:].fill_(bucket)
+        tail = LateLayerTail(
+            token_indices=indices,
+            positions=indices,
+            extend_seq_lens=torch.tensor([SWA_WINDOW, short], device=device),
+            extend_seq_lens_cpu=[SWA_WINDOW, short],
+            swa_out_cache_loc=indices,
+            scatter_indices=scatter,
+            real_rows_count=live,
+        )
+        attn.tail_forward_metadata = SimpleNamespace(late_layer_tail=tail)
+        batch = SimpleNamespace(tail_metadata=attn.tail_forward_metadata)
+        return set_tc_piecewise_forward_context(batch, [], None, [], [])
+
+    @eager_on_graph
+    def check_tail():
+        assert attn.forward_metadata is attn.tail_forward_metadata
+
+    def forward(bucket):
+        before = runner.raw_route().token_slots.clone()
+        deepseek_v4.bcg_deepseek_v4_enter_late_layer_tail()
+        tail = attn.forward_metadata.late_layer_tail
+        with backend.use_token_rows(
+            tail.rows, padding_mask=tail.scatter_indices >= bucket
+        ):
+            dense = runner.raw_route().token_slots.clone()
+            check_tail()  # The gathered slots must survive across segments.
+            info = backend.batch_info
+            moe = info.token_slots[: info.num_tokens].clone()
+        deepseek_v4.bcg_deepseek_v4_exit_late_layer_tail()
+        return before, dense, moe, runner.raw_route().token_slots.clone()
+
+    pool, stream = torch.cuda.graph_pool_handle(), torch.cuda.Stream()
+    captures = {}
+    with forward_context(ForwardContext(attn)), enable_breakable_cuda_graph():
+        for bucket in (2 * capacity, capacity):
+            graph = BreakableCUDAGraph()
+            with refresh(bucket, -1, -1, SWA_WINDOW):
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    forward(bucket)
+                torch.cuda.synchronize()
+                with BreakableCUDAGraphCapture(graph, pool=pool, stream=stream):
+                    outputs = forward(bucket)
+                captures[bucket] = graph, outputs
+
+        for bucket, first, second, short in (
+            (capacity, 0, 1, 17),
+            (2 * capacity, 1, -1, 53),
+            (capacity, -1, 0, SWA_WINDOW),
+            (2 * capacity, 0, 1, 1),
+        ):
+            graph, (before, dense, moe, after) = captures[bucket]
+            with refresh(bucket, first, second, short):
+                graph.replay()
+            assert attn.forward_metadata is None
+            assert backend.batch_info is full
+            expected = torch.full_like(dense, -1)
+            expected[:SWA_WINDOW].fill_(first)
+            expected[SWA_WINDOW : SWA_WINDOW + short].fill_(second)
+            torch.testing.assert_close(dense, expected)
+            torch.testing.assert_close(moe, expected)
+            torch.testing.assert_close(before, slots[:bucket])
+            torch.testing.assert_close(after, slots[:bucket])
+
+
 def test_route_cache_visibility_follows_parallel_stream_joins():
     backend = TritonV2LoRABackend(4, torch.device("cuda"))
     runner, workspace = backend.runner, backend.runner.workspace

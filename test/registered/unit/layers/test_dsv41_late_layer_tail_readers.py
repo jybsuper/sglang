@@ -97,6 +97,123 @@ class TestWholeExtendLayout(CustomTestCase):
         torch.testing.assert_close(floor, expected)
 
 
+class TestLoRATailRows(CustomTestCase):
+    def test_decoder_replay_requires_compatible_lora_routing(self):
+        from sglang.srt.arg_groups.deepseek_v4_hook import (
+            validate_deepseek_v41_features,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        def check(**kwargs):
+            args = ServerArgs(
+                model_path="dummy",
+                enable_decoder_swa_bounded_replay=True,
+                cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
+                **kwargs,
+            )
+            args._model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="deepseek_v41")
+            )
+            validate_deepseek_v41_features(args)
+
+        with patch(
+            "sglang.srt.arg_groups.deepseek_v4_hook.get_platform",
+            return_value=SimpleNamespace(is_cuda=True, is_hip=False),
+        ):
+            for lora in (
+                dict(enable_lora=True),
+                dict(lora_paths=["adapter=/tmp/adapter"]),
+            ):
+                with self.subTest(**lora):
+                    check(lora_backend="triton_v2", **lora)
+                    with self.assertRaisesRegex(ValueError, "triton_v2"):
+                        check(lora_backend="triton", **lora)
+                    with self.assertRaisesRegex(ValueError, "LoRA with prefill CP"):
+                        check(lora_backend="triton_v2", enable_prefill_cp=True, **lora)
+                    with self.assertRaisesRegex(ValueError, "encoder.*LoRA"):
+                        check(enable_encoder_swa_bounded_replay=True, **lora)
+
+    def test_tail_switches_after_source_kv_and_restores_on_error(self):
+        from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
+        from sglang.srt.lora.backend.triton_v2_backend import TritonV2LoRABackend
+        from sglang.srt.models import deepseek_v4
+
+        # Each request drops its first row, so taking a prefix would misroute.
+        n = SWA_WINDOW + 1
+        ids = torch.arange(2 * n)
+        rows = ids.view(2, n)[:, 1:].flatten()
+        backend = TritonV2LoRABackend(2, CPU)
+        full = backend.batch_info = backend._new_batch(2, len(ids))
+        full.num_tokens = len(ids)
+        full.token_slots[:n] = 0
+        full.token_slots[n:] = 1
+        runner = backend.runner
+        runner.bind_token_slots(full.token_slots, full.num_tokens)
+        original = runner.raw_route()
+        runner.workspace.routes[()] = {}
+
+        attn = MagicMock()
+        attn.model_runner.lora_manager.lora_backend = backend
+        attn.tail_forward_metadata.late_layer_tail = deepseek_v4_backend.LateLayerTail(
+            token_indices=rows,
+            positions=rows,
+            extend_seq_lens=torch.tensor([SWA_WINDOW] * 2),
+            extend_seq_lens_cpu=[SWA_WINDOW] * 2,
+            swa_out_cache_loc=rows,
+        )
+        attn.write_tail_source_kv.side_effect = lambda **kw: self.assertIs(
+            runner.raw_route(), original
+        )
+
+        def late_layer(*, input_ids, **kwargs):
+            self.assertFalse(runner.workspace.routes)
+            torch.testing.assert_close(input_ids, rows)
+            expected = full.token_slots[rows]
+            torch.testing.assert_close(runner.raw_route().token_slots, expected)
+            self.assertEqual(backend.batch_info.num_tokens, len(rows))
+            torch.testing.assert_close(backend.batch_info.token_slots, expected)
+            runner.workspace.routes[()] = {}
+            raise RuntimeError("late layer")
+
+        config = DeepSeekV4Config(
+            architectures=["DeepseekV4ForCausalLM"],
+            quantization_config={},
+            rope_scaling={},
+            compress_ratios=[1],
+            engram_layer_ids=[],
+            engram_num_embeddings=[],
+            model_type="deepseek_v41",
+            num_hidden_layers=1,
+            kv_source_layer_ids=[0],
+            index_source_layer_ids=[0],
+            hc_pre_from_prev_sublayer=True,
+        )
+        layer = MagicMock(engram=None, forward_hc_pre_from_prev=late_layer)
+        pp = SimpleNamespace(world_size=1, is_first_rank=False, is_last_rank=False)
+        batch = _batch([n, n])
+        batch.forward_mode = ForwardMode.EXTEND
+        with (
+            get_context().override_server_args(
+                enable_lora=True, enable_decoder_swa_bounded_replay=True
+            ),
+            get_parallel().override(pp_group=pp),
+            patch.object(deepseek_v4, "make_pp_layers", return_value=([layer], 0, 1)),
+            patch.multiple(deepseek_v4, _is_cuda=False, _is_hip=False, _is_npu=False),
+            patch.object(deepseek_v4, "get_attn_backend", return_value=attn),
+            patch.object(deepseek_v4, "is_cp_active", return_value=False),
+            patch.object(deepseek_v4, "check_cuda_graph_backend", return_value=True),
+            patch.object(deepseek_v4.mhc, "combine", return_value=ids),
+            self.assertRaisesRegex(RuntimeError, "late layer"),
+        ):
+            DeepseekV4Model(config)._forward_impl(
+                ids, ids, batch, None, {"hidden_states": ids[:, None, None]}
+            )
+        attn.write_tail_source_kv.assert_called_once()
+        self.assertIs(backend.batch_info, full)
+        self.assertFalse(runner.workspace.routes)
+        torch.testing.assert_close(runner.raw_route().token_slots, full.token_slots)
+
+
 class TestPrefillGraphTailCapacity(CustomTestCase):
     """The backend's graph check and the DP vote's view of it agree: no DP rank
     replays the prefill graph while another runs the step eagerly."""
