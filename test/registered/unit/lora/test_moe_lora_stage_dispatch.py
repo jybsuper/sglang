@@ -40,6 +40,52 @@ def _method(path, name, **scope):
     return scope[name]
 
 
+def test_mxfp4_clamped_swiglu_admission(monkeypatch):
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+    from sglang.srt.lora.moe import runner
+
+    layer = SimpleNamespace(
+        hidden_size=5120,
+        num_local_experts=96,
+        w2_weight=SimpleNamespace(device=torch.device("cuda")),
+        params_dtype=torch.bfloat16,
+        quant_method=mock.Mock(spec=Fp8MoEMethod, is_fp4_expert=True),
+        dispatcher=mock.Mock(spec=StandardDispatcher, skip_local_expert_mapping=False),
+        should_fuse_routed_scaling_factor_in_topk=False,
+        moe_runner_config=MoeRunnerConfig(top_k=6, swiglu_limit=10.0),
+    )
+    # Bind the real layer config and plans, without allocating GPU weights.
+    provider_cls = mock.Mock(return_value=mock.Mock(gate_up_slices=2))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 0))
+    monkeypatch.setattr(
+        runner, "get_moe_runner_backend", lambda: MoeRunnerBackend.LORA_MARLIN
+    )
+    monkeypatch.setattr(runner, "select_provider_cls", lambda *_: provider_cls)
+    assert runner.MoeLoraRunner._admit(layer) == "mxfp4"
+    bound = runner.MoeLoraRunner.from_layer(
+        layer, is_shared_outer=False, physical_rank=16
+    )
+    assert bound.swiglu_limit == 10.0
+
+    for limit in (0.0, -1.0, float("nan"), float("inf")):
+        layer.moe_runner_config = MoeRunnerConfig(swiglu_limit=limit)
+        with pytest.raises(NotImplementedError, match="swiglu_limit"):
+            runner.MoeLoraRunner._admit(layer)
+    for options in (
+        {"is_gated": False},
+        {"activation": "relu2"},
+        {"gemm1_alpha": 1.702},
+        {"gemm1_beta": 1.0},
+        {"gemm1_clamp_limit": 7.0},
+    ):
+        layer.moe_runner_config = MoeRunnerConfig(swiglu_limit=10.0, **options)
+        with pytest.raises(NotImplementedError):
+            runner.MoeLoraRunner._admit(layer)
+
+
 def test_a_family_writes_its_bridge():
     # Regression: NVFP4 shared plans admitted token_dense before it had an executor.
     spec = SimpleNamespace(
