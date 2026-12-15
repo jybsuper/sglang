@@ -134,6 +134,50 @@ class TestShouldApplyLoRAGate(CustomTestCase):
         self.assertEqual(manager.embed_tokens_module, LANGUAGE_EMBED_TOKENS)
 
 
+class TestDeepSeekV41Targets(CustomTestCase):
+    def test_main_attention_excludes_indexer_and_compressor(self):
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.lora.utils import auto_detect_lora_target_modules
+
+        cfg = SimpleNamespace(model_type="deepseek_v41", num_hidden_layers=1)
+        leaves = ["wq_a", "wkv", "wq_b", "wo_a", "wo_b"]
+        targets = {f"self_attn.{leaf}" for leaf in leaves}
+        miles = [f"layers.*.attn.{leaf}" for leaf in leaves]
+        paths = targets | {
+            "self_attn.indexer.wq_b",
+            "self_attn.indexer.weights_proj",
+            "self_attn.compressor.wkv",
+            "vision.blocks.0.attn.qkv_proj",
+        }
+        model = SimpleNamespace(
+            config=cfg,
+            named_modules=lambda: [(name, LinearBase(1, 1)) for name in paths],
+        )
+        self.assertEqual(auto_detect_lora_target_modules(model), targets)
+        self.assertEqual(get_normalized_target_modules(leaves, cfg), targets)
+        self.assertEqual(get_normalized_target_modules(miles, cfg), targets)
+        self.assertEqual(get_normalized_target_modules(["wq_b"]), {"indexer.wq_b"})
+        for name in ("indexer.wq_b", "compressor.wkv"):
+            with self.assertRaisesRegex(ValueError, "Unsupported DeepSeek"):
+                get_normalized_target_modules([name], cfg)
+
+        adapter = LoRAAdapter(
+            uid="v41",
+            config=LoRAConfig.from_dict(
+                dict(peft_type="LORA", r=2, lora_alpha=2, target_modules=miles)
+            ),
+            base_hf_config=cfg,
+            load_config=None,
+            lora_backend=None,
+        )
+        adapter.initialize_weights_from_tensors(
+            {"layers.0.attn.wq_b.lora_A.weight": torch.ones(2, 8)}
+        )
+        self.assertIn(
+            "layers.0.self_attn.wq_b.lora_A.weight", adapter.layers[0].weights
+        )
+
+
 class TestAttentionGateTargets(CustomTestCase):
     def test_attention_gate_is_explicit_and_never_stacked_with_mlp(self):
         """The attention gate used to become gate_up_proj, colliding with MLP LoRA."""
