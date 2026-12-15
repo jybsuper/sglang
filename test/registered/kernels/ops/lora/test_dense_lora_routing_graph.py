@@ -1,6 +1,7 @@
 """Dense route cache lifetime across warmup, capture, and replay."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -203,6 +204,70 @@ def test_dense_moe_token_route_reuse_graph_replay(overlap, moe_first):
                         low_rank @ moe_b[slot, expert].float().T
                     )
         torch.testing.assert_close(delta.float(), expected_delta, atol=0.005, rtol=0.04)
+
+
+@torch.inference_mode()
+def test_eager_side_bridge_records_caller_stream():
+    runner = TritonV2LoRABackend(4, torch.device("cuda")).runner
+    caller = torch.cuda.Stream()
+    with torch.cuda.stream(caller):
+        slots = torch.zeros(16, dtype=torch.int32, device="cuda")
+        _bind(runner, slots, graph_mode=False)
+        b = torch.ones(4, 128, 16, dtype=torch.bfloat16, device="cuda")
+        # An embedding shrink can return a temporary even for a small batch.
+        # Check the handoff directly instead of racing the caching allocator.
+        with torch.cuda.stream(runner.workspace.side_stream(slots.device)):
+            bridge = b.new_empty((16, 16))
+        with patch.object(
+            bridge, "record_stream", wraps=bridge.record_stream
+        ) as record:
+            out = runner.apply(
+                slots,
+                lambda: b.new_zeros((16, 128)),
+                DensePlan(overlap=Overlap.A),
+                a=bridge,
+                b=b,
+                offsets=(0, 128),
+                a_fn=lambda: bridge.fill_(1),
+            )
+        record.assert_called_once_with(caller)
+        torch.testing.assert_close(out, torch.full_like(out, 16))
+
+
+@torch.inference_mode()
+def test_dense_side_bridge_survives_inline_shrink():
+    runner = TritonV2LoRABackend(4, torch.device("cuda")).runner
+    x = torch.ones(16, 128, dtype=torch.bfloat16, device="cuda")
+    a = x.new_ones((4, 16, 128))
+    b = x.new_ones((4, 128, 16))
+    slots = torch.zeros(16, dtype=torch.int32, device="cuda")
+    _bind(runner, slots, graph_mode=True)
+    plan = DensePlan(overlap=Overlap.A)
+
+    def base():
+        # A model stream may share the LoRA side stream. Force an inline
+        # shrink there between the first projection's shrink and expand.
+        side = runner.workspace.side_stream(x.device)
+        with torch.cuda.stream(side):
+            runner.run_a(x, -a, stack=1, plan=DensePlan())
+        torch.cuda.current_stream().wait_stream(side)
+        return torch.zeros_like(x)
+
+    def forward():
+        runner.reset_routes()
+        return runner.apply(x, base, plan, a=a, b=b, offsets=(0, 128))
+
+    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        eager = forward()
+        with torch.cuda.graph(graph, stream=stream):
+            out = forward()
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+    expected = torch.full_like(x, 128 * 16)
+    torch.testing.assert_close(eager, expected)
+    torch.testing.assert_close(out, expected)
 
 
 def _compressor_inputs(ratio, rows):
