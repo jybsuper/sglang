@@ -157,9 +157,8 @@ class TestDeepSeekV41Targets(CustomTestCase):
         self.assertEqual(get_normalized_target_modules(leaves, cfg), targets)
         self.assertEqual(get_normalized_target_modules(miles, cfg), targets)
         self.assertEqual(get_normalized_target_modules(["wq_b"]), {"indexer.wq_b"})
-        for name in ("indexer.wq_b", "compressor.wkv"):
-            with self.assertRaisesRegex(ValueError, "Unsupported DeepSeek"):
-                get_normalized_target_modules([name], cfg)
+        with self.assertRaisesRegex(ValueError, "Unsupported DeepSeek"):
+            get_normalized_target_modules(["indexer.wq_b"], cfg)
 
         adapter = LoRAAdapter(
             uid="v41",
@@ -176,6 +175,96 @@ class TestDeepSeekV41Targets(CustomTestCase):
         self.assertIn(
             "layers.0.self_attn.wq_b.lora_A.weight", adapter.layers[0].weights
         )
+
+    def test_compressor_targets_and_stacking(self):
+        from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
+        from sglang.srt.lora.layers import get_lora_layer
+        from sglang.srt.lora.mem_pool import LoRAMemoryPool
+        from sglang.srt.lora.utils import auto_detect_lora_target_modules
+        from sglang.srt.runtime_context import get_parallel
+
+        model = torch.nn.Module()
+        model.config = SimpleNamespace(
+            model_type="deepseek_v41",
+            num_hidden_layers=2,
+            hidden_size=8,
+            head_dim=4,
+            num_attention_heads=2,
+        )
+        model.layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+        for layer, ratio in zip(model.layers, (2, 1)):
+            layer.self_attn = torch.nn.Module()
+            layer.self_attn.compressor = DeepseekV41Compressor(
+                8, 4, ratio, 1e-6, fused_compress=True
+            )
+        kv, gate, fused = "compressor.wkv", "compressor.wgate", "compressor.wkv_gate"
+        self.assertEqual(auto_detect_lora_target_modules(model), {kv, gate, fused})
+        modules = [
+            {name: get_lora_layer(layer.get_submodule(name), None)}
+            for layer, name in zip(
+                model.layers, ("self_attn." + fused, "self_attn." + kv)
+            )
+        ]
+        config = LoRAConfig.from_dict(
+            dict(peft_type="LORA", r=2, lora_alpha=2, target_modules="all-linear")
+        )
+        a, b = torch.ones(2, 8), torch.ones(4, 2)
+        weights = {
+            "layers.0.attn.compressor.wkv.lora_A.weight": a,
+            "layers.0.attn.compressor.wkv.lora_B.weight": b,
+            "layers.0.attn.compressor.wgate.lora_A.default.weight": 2 * a,
+            "layers.0.attn.compressor.wgate.lora_B.default.weight": 2 * b,
+            "layers.1.attn.compressor.wkv.lora_A.weight": 3 * a,
+            "layers.1.attn.compressor.wkv.lora_B.weight": 3 * b,
+        }
+        for missing in ("A", "B"):
+            bad = weights.copy()
+            del bad[f"layers.0.attn.compressor.wgate.lora_{missing}.default.weight"]
+            with self.assertRaisesRegex(ValueError, f"Missing LoRA {missing}"):
+                LoRAAdapter(
+                    "c", config, model.config, None, None
+                ).initialize_weights_from_tensors(bad)
+
+        adapter = LoRAAdapter("c", config, model.config, None, None, base_model=model)
+        adapter.initialize_weights_from_tensors(weights)
+        # An all-linear adapter must respect the CLI even when C2 is fused.
+        for targets in ([kv], [gate], [kv, gate]):
+            with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1):
+                pool = LoRAMemoryPool(
+                    base_hf_config=model.config,
+                    max_device_loras=1,
+                    dtype=torch.float32,
+                    max_lora_rank=2,
+                    target_modules=get_normalized_target_modules(targets, model.config),
+                    base_model=model,
+                    eviction_policy="lru",
+                    lora_added_tokens_size=0,
+                    lora_layer_ids=[0, 1],
+                    has_embed_tokens_lora=False,
+                    has_lm_head_lora=False,
+                    strict_loading=True,
+                )
+            active = [modules[0], modules[1] if kv in targets else {}]
+
+            def load():
+                pool.load_lora_weight_to_buffer("c", 0, adapter, active, None, None)
+
+            if len(targets) == 1:
+                with self.assertRaisesRegex(ValueError, "skipped"):
+                    load()
+                pool.strict_loading = False
+            load()
+            for buffers, factor in ((pool.A_buffer, a), (pool.B_buffer, b)):
+                expected = torch.cat(
+                    (factor * (kv in targets), 2 * factor * (gate in targets))
+                )
+                torch.testing.assert_close(buffers[fused][0][0], expected)
+                self.assertIsNone(buffers[fused][1])
+                if kv in targets:
+                    self.assertIsNone(buffers[kv][0])
+                    torch.testing.assert_close(buffers[kv][1][0], 3 * factor)
+                if gate in targets:
+                    self.assertEqual(buffers[gate], [None, None])
 
 
 class TestAttentionGateTargets(CustomTestCase):

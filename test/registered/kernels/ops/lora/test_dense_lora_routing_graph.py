@@ -20,6 +20,15 @@ from sglang.srt.lora.moe.plan import (
 )
 from sglang.srt.lora.moe.routing import build_moe_routes
 from sglang.srt.lora.utils import Phase
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    BreakableCUDAGraph,
+    BreakableCUDAGraphCapture,
+    eager_on_graph,
+    enable_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+    set_tc_piecewise_forward_context,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -196,6 +205,203 @@ def test_dense_moe_token_route_reuse_graph_replay(overlap, moe_first):
         torch.testing.assert_close(delta.float(), expected_delta, atol=0.005, rtol=0.04)
 
 
+def _compressor_inputs(ratio, rows):
+    from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
+    from sglang.srt.lora.lora_manager import LoRAManager
+    from sglang.srt.runtime_context import get_context, get_parallel
+
+    comp = DeepseekV41Compressor(128, 64, ratio, 1e-6, fused_compress=True).cuda()
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(
+        model_type="deepseek_v41",
+        num_hidden_layers=1,
+        hidden_size=128,
+        head_dim=64,
+        num_attention_heads=2,
+    )
+    model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.layers[0].compressor = comp
+    with (
+        get_context().override_server_args() as args,
+        get_parallel().override(tp_rank=0),
+    ):
+        manager = LoRAManager(
+            model,
+            model.config,
+            4,
+            None,
+            torch.bfloat16,
+            args,
+            lora_backend="triton_v2",
+            max_lora_rank=16,
+            target_modules={"compressor.wkv", "compressor.wgate"},
+        )
+    layer = comp.wkv_gate if ratio == 2 else comp.wkv
+    gen = torch.Generator(device="cuda").manual_seed(41)
+
+    def rand(*shape):
+        return (torch.randn(shape, device="cuda", generator=gen) * 0.1).bfloat16()
+
+    x = rand(rows, 128)
+    a, b = layer.lora_a, layer.lora_b
+    a.copy_(rand(*a.shape))
+    b.copy_(rand(*b.shape))
+    return manager, comp, x, a, b
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@torch.inference_mode()
+def test_dsv41_compressor_replay(ratio):
+    from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        capture_lora_variant,
+        model_capture_mode,
+    )
+
+    manager, comp, x, a, b = _compressor_inputs(ratio, rows=8)
+    backend = manager.lora_backend
+    layer = comp.wkv_gate if ratio == 2 else comp.wkv
+
+    def project():
+        return comp.project_fused(x) if ratio == 2 else comp.wkv(x)
+
+    base = (
+        linear_bf16_fp32(x, layer.weight)
+        if ratio == 2
+        else torch.nn.functional.linear(x, layer.weight)
+    )
+    # Capture on an inactive batch, as the decode runner does before adapters arrive.
+    batch = backend.batch_info = backend._new_batch(8, 8, graph=True)
+    slots = batch.token_slots
+    backend.runner.begin_batch(
+        token_slots=slots,
+        lora_ranks=batch.lora_ranks,
+        scalings=batch.scalings,
+        num_tokens=slots.numel(),
+        phase=Phase.DECODE,
+        graph_mode=True,
+    )
+    torch.testing.assert_close(project(), base, rtol=0, atol=0)
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), model_capture_mode(), capture_lora_variant("lora"):
+        project()
+        backend.reset_routing_cache()
+        with torch.cuda.graph(graph, stream=stream):
+            out = project()
+    torch.cuda.current_stream().wait_stream(stream)
+
+    # Alternate slots with different ranks and scales. C2 has two independent A blocks.
+    batch.lora_ranks[:2].copy_(torch.tensor([16, 8], device="cuda", dtype=torch.int32))
+    batch.scalings[:2].copy_(torch.tensor([1.0, 0.5], device="cuda"))
+    for step in (0, 1):
+        slots.copy_((torch.arange(8, device="cuda") + step) % 3 - 1)
+        graph.replay()
+        expected = base.float().clone()
+        for slot, rank in enumerate((16, 8)):
+            rows = slots == slot
+            for j in range(ratio):
+                cols = slice(j * 64, (j + 1) * 64)
+                low = x[rows].float() @ a[slot, j * rank : (j + 1) * rank].float().T
+                delta = low.bfloat16().float() @ b[slot, cols, :rank].float().T
+                expected[rows, cols] += delta * (1.0 if slot == 0 else 0.5)
+        torch.testing.assert_close(out, expected.to(base.dtype), atol=0.002, rtol=0.01)
+    slots.fill_(-1)
+    graph.replay()
+    torch.testing.assert_close(out, base, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_dsv41_compressor_fp32_delta():
+    from sglang.srt.lora.dense import plan as dense
+
+    manager, comp, x, a, b = _compressor_inputs(2, rows=16)
+    backend = manager.lora_backend
+    backend.batch_info = SimpleNamespace(has_active_lora=True)
+    _bind(
+        backend.runner,
+        torch.zeros(16, device="cuda", dtype=torch.int32),
+        graph_mode=False,
+    )
+    backend.runner.plan_for = lambda *args, **kwargs: DensePlan(
+        a_family=dense.AFamily.ALL_SLOTS,
+        b_family=dense.BFamily.PER_ROW,
+        overlap=Overlap.AB_DELTA,
+    )
+    # Both halves produce 1 + 2**-10, which rounds to 1 in a BF16 delta buffer.
+    x.fill_(1)
+    a.zero_()[:, :, 0] = 1
+    b.zero_()[:, :, 0] = 1
+    b[:, :, 1] = 2**-10
+    expected = comp.wkv_gate.base_layer(x) + (1 + 2**-10)
+    torch.testing.assert_close(comp.project_fused(x), expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_dsv41_compressor_padded_prefill_replay():
+    from sglang.srt.layers.attention.deepseek_v4_backend import (
+        _bcg_low_ratio_source_projections,
+    )
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    manager, comp, x, _, _ = _compressor_inputs(ratio=2, rows=256)
+    backend = manager.lora_backend
+    backend.init_prefill_cuda_graph_batch_info(len(x), 2)
+    manager.memory_pool.uid_to_buffer_id = {"a": 0, "b": 1, None: 2}
+    manager.loras = {
+        uid: SimpleNamespace(config=SimpleNamespace(r=rank), scaling=scale)
+        for uid, rank, scale in (("a", 16, 1.0), ("b", 8, 0.5))
+    }
+    layer = SimpleNamespace(compressor=comp)
+    bufs = {"kv_score": torch.empty_like(x, dtype=torch.float32)}
+
+    def prepare(live, ids):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            lora_ids=ids,
+            extend_num_tokens=live,
+            extend_seq_lens_cpu=[64, live - 64],
+            global_num_token_non_padded_cpu=live,
+        )
+        manager.prepare_lora_batch(batch)
+        return set_tc_piecewise_forward_context(batch, [], None, [], [])
+
+    def forward():
+        # Both captured segments reuse the bucket route across the live-row break.
+        before = comp.project_fused(x)
+        _bcg_low_ratio_source_projections(layer, x, None, None, bufs, True, False)
+        return before, comp.project_fused(x)
+
+    graph, stream = BreakableCUDAGraph(), torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        with enable_breakable_cuda_graph(), prepare(len(x), [None, None]):
+            forward()
+            backend.reset_routing_cache()
+            with BreakableCUDAGraphCapture(
+                graph, pool=torch.cuda.graph_pool_handle(), stream=stream
+            ):
+                before, after = forward()
+
+        # Prepare outside BCG so the eager break gets its own workspace on replay.
+        for live, ids in ((129, ["a", "b"]), (217, ["b", "a"])):
+            with prepare(live, ids), enable_breakable_cuda_graph():
+                graph.replay()
+            # A clobbered route can turn the live-row sentinel into a padding index.
+            expected = comp.project_fused(x)
+            torch.testing.assert_close(before, expected, rtol=0, atol=0)
+            torch.testing.assert_close(after, expected, rtol=0, atol=0)
+            projected = bufs["kv_score"]
+            torch.testing.assert_close(
+                projected[:live], comp.project_fused(x[:live]), rtol=0, atol=0
+            )
+            base = comp.wkv_gate.base_layer(x[:live])
+            assert (projected[:live] != base).any(dim=1).all()
+            assert not projected[live:].count_nonzero()
+
+
 def test_bounded_replay_uses_live_tail_rows_and_padding():
     from sglang.srt.layers.attention.deepseek_v4_backend import (
         SWA_WINDOW,
@@ -204,15 +410,6 @@ def test_bounded_replay_uses_live_tail_rows_and_padding():
     from sglang.srt.model_executor.forward_context import (
         ForwardContext,
         forward_context,
-    )
-    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
-        BreakableCUDAGraph,
-        BreakableCUDAGraphCapture,
-        eager_on_graph,
-        enable_breakable_cuda_graph,
-    )
-    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
-        set_tc_piecewise_forward_context,
     )
     from sglang.srt.models import deepseek_v4
 
