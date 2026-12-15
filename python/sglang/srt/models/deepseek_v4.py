@@ -1077,8 +1077,11 @@ class MqaAttentionBase(nn.Module):
         fuse: bool = (
             envs.SGLANG_OPT_FUSE_WQA_WKV.get() if fuse_wqa_wkv is None else fuse_wqa_wkv
         )
-        # Miles exports separate adapters for the two replicated projections.
-        if self.is_dsv41 and get_lora().enable_lora:
+        if (
+            self.is_dsv41
+            and get_lora().enable_lora
+            and not get_lora().dsv41_lora_can_fuse_wqa_wkv
+        ):
             fuse = False
         # Separate ModelSlim projections carry their own INT8 quantization
         # parameters, which the native weight/FP8-scale fusion cannot merge.

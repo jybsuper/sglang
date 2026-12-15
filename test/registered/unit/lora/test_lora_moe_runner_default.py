@@ -103,6 +103,7 @@ def _resolve(**kwargs) -> dict:
 
 
 def _check(backend, **kwargs):
+    kwargs.setdefault("moe_a2a_backend", "none")
     check_lora_moe_runner_args(_args(backend, enable_lora=True, **kwargs))
 
 
@@ -187,6 +188,53 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
         # With no flag, the checkpoint's own method is checked.
         with self.assertRaisesRegex(ValueError, "cannot serve awq MoE weights"):
             _check("lora_cutedsl", resolved_quantization="awq")
+
+    def test_dsv41_attention_defaults(self):
+        from unittest.mock import patch
+
+        from sglang.srt.arg_groups.deepseek_v4_hook import apply_deepseek_v4_defaults
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        q = _adapter(directory, "q", ["attn.wq_a"])
+        all_linear = _adapter(directory, "all", "all-linear")
+        arch = "DeepseekV4ForCausalLM"
+        mega, mla = "flashmla_mega", "flashmla"
+        for options, backend, can_fuse in (
+            ({}, mega, False),
+            (dict(lora_paths=[self.moe_adapter]), mega, True),
+            (dict(lora_paths=[self.moe_adapter, q]), mla, False),
+            (
+                dict(lora_paths=[q], tp_size=4, disaggregation_mode="prefill"),
+                mla,
+                False,
+            ),
+            (dict(lora_paths=[q], enable_lora=False), mega, False),
+            (dict(lora_paths=[all_linear]), mla, False),
+            (
+                dict(lora_paths=[all_linear], lora_target_modules=MOE_TARGETS),
+                mega,
+                True,
+            ),
+            (dict(enable_lora=True, lora_target_modules=["compressor.wkv"]), mla, True),
+            (dict(enable_lora=True, lora_target_modules=["wq_b", "wo_a"]), mla, True),
+            (dict(enable_lora=True, lora_target_modules=["wkv"]), mla, False),
+            (dict(lora_paths=[self.moe_adapter], dsv4_attn_backend=mla), mla, True),
+            (dict(enable_lora=True, lora_target_modules=["all"]), mla, False),
+            (dict(lora_paths=[q], dsv4_attn_backend=mega), mega, False),
+        ):
+            with (
+                self.subTest(options=options),
+                patch("sglang.srt.utils.device.is_sm100_supported", return_value=True),
+            ):
+                args = _args(device="cuda", max_lora_rank=16, **options)
+                args._model_config.hf_config = SimpleNamespace(
+                    model_type="deepseek_v41", architectures=[arch]
+                )
+                apply_deepseek_v4_defaults(args, arch)
+                cfg = resolving_view(args)
+                self.assertEqual(cfg.dsv4_attn_backend, backend)
+                self.assertEqual(cfg.dsv41_lora_can_fuse_wqa_wkv, can_fuse)
 
     def test_gates_targets_and_lora_paths_forms(self):
         moe, attention = [self.moe_adapter], [self.attention_adapter]
