@@ -27,6 +27,7 @@ from sglang.srt.lora import lora_manager as lora_manager_module
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -132,6 +133,116 @@ class TestShouldApplyLoRAGate(CustomTestCase):
 
         self.assertEqual(list(manager.lora_modules[0]), [LANGUAGE_QKV])
         self.assertEqual(manager.embed_tokens_module, LANGUAGE_EMBED_TOKENS)
+
+
+class TestMoEOuterLayout(CustomTestCase):
+    @staticmethod
+    def _manager(shared=None):
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        model = torch.nn.Linear(8, 8)
+        model.config = SimpleNamespace(
+            num_hidden_layers=1, vocab_size=8, hidden_size=8, n_routed_experts=4
+        )
+        with (
+            get_context().override_server_args(
+                experts_shared_outer_loras=shared
+            ) as args,
+            get_parallel().override(tp_rank=0),
+        ):
+            return LoRAManager(
+                model,
+                model.config,
+                2,
+                None,
+                torch.float32,
+                args,
+                lora_backend="triton_v2",
+                max_lora_rank=2,
+                target_modules={"gate_up_proj", "down_proj"},
+            )
+
+    def test_preload_checks_explicit_layout_before_wrapping(self):
+        for shared, key, shape in (
+            (False, "experts.gate_up_proj.lora_A", (1, 4, 8)),
+            (True, "experts.0.down_proj.lora_B", (8, 2)),
+        ):
+
+            def preload(manager, paths):
+                layer = SimpleNamespace(
+                    weights={f"mlp.{key}.weight": torch.ones(shape)}
+                )
+                manager.configs = {}
+                manager.loras = {"id": SimpleNamespace(uid="id", layers=[layer])}
+
+            with (
+                patch.object(LoRAManager, "init_lora_adapters", preload),
+                patch.object(LoRAManager, "init_lora_modules", side_effect=self.fail),
+                self.assertRaisesRegex(RuntimeError, "shared-outer"),
+            ):
+                self._manager(shared)
+
+    def test_pool_rejects_incompatible_expert_factors_before_registration(self):
+        manager = self._manager()
+        ref = LoRARef("id", "test", "test", False)
+        config = dict(peft_type="LORA", r=2, lora_alpha=2, target_modules="all-linear")
+
+        def load(key, shape):
+            weights = {
+                f"layers.0.mlp.{key}.weight": torch.ones(shape),
+                "layers.0.mlp.shared_experts.down_proj.lora_B.weight": torch.ones(8, 2),
+            }
+            return manager.load_lora_adapter_from_tensors(ref, weights, config)
+
+        def reject(key, shape, reason):
+            result = load(key, shape)
+            self.assertFalse(result.success)
+            self.assertIn(reason, result.error_message)
+            self.assertFalse(manager.loras or manager.configs or manager.lora_refs)
+
+        for shared, key, shape in (
+            (False, "experts.gate_proj.lora_A", (1, 2, 8)),
+            (False, "experts.down_proj.lora_B", (1, 8, 2)),
+            (True, "experts.gate_proj.lora_A", (4, 2, 8)),
+            (True, "experts.0.down_proj.lora_B", (8, 2)),
+        ):
+            manager.memory_pool.experts_shared_outer_loras = shared
+            reject(key, shape, "shared-outer")
+
+        manager.memory_pool.experts_shared_outer_loras = False
+        reject("experts.gate_proj.lora_A", (3, 2, 8), "expert dimension")
+        reject("experts.down_proj.lora_B", (5, 8, 2), "expert dimension")
+        reject("experts.4.down_proj.lora_B", (8, 2), "expert ID 4")
+        # Numbered weights can target a subset of experts.
+        self.assertTrue(load("experts.3.down_proj.lora_B", (8, 2)).success)
+        manager.init_lora_adapters()
+
+        manager.memory_pool.experts_shared_outer_loras = True
+        reject("experts.-1.gate_proj.lora_B", (4, 2), "expert ID -1")
+        reject("experts.7.down_proj.lora_A", (2, 4), "expert ID 7")
+        for key, shape in (
+            ("experts.gate_proj.lora_B", (1, 4, 2)),
+            ("experts.down_proj.lora_A", (3, 2, 4)),
+            ("experts.gate_proj.lora_A", (2, 8)),
+            ("experts.gate_proj.lora_B", (4, 2)),
+            ("experts.down_proj.lora_A", (2, 4)),
+            ("experts.down_proj.lora_B", (8, 2)),
+        ):
+            reject(key, shape, "expert dimension")
+
+        # Retry the same ID with a full inner factor and a singleton outer factor.
+        self.assertTrue(load("experts.down_proj.lora_A", (4, 2, 4)).success)
+        manager.init_lora_adapters()
+        self.assertTrue(load("experts.down_proj.lora_B", (1, 8, 2)).success)
+
+        # A down-only CLI selects dense projections, leaving routed experts unused.
+        manager.init_lora_adapters()
+        manager.target_modules.remove("gate_up_proj")
+        manager.memory_pool.experts_shared_outer_loras = False
+        reject("experts.down_proj.lora_B", (8, 2), "expert dimension")
+        self.assertTrue(load("experts.gate_proj.lora_A", (2, 8)).success)
+        manager.init_lora_adapters()
+        self.assertTrue(load("experts.down_proj.lora_B", (1, 8, 2)).success)
 
 
 class TestDeepSeekV41Targets(CustomTestCase):
