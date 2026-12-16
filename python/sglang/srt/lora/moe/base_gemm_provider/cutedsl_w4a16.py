@@ -337,7 +337,7 @@ class CuteDslMxfp4W4A16Provider(CuteDslNvFp4W4A16Provider):
             != (5120, 2304, 6)
             or (layer.moe_ep_size, layer.num_experts, self.num_local_experts)
             != (4, 384, 96)
-            or "GB300" not in torch.cuda.get_device_name(self._w13.device)
+            or torch.cuda.get_device_capability(self._w13.device) != (10, 3)
             or not is_dsv41_lora_config(process_model_config().hf_config)
             or get_spec().speculative_algorithm is not None
         ):
@@ -349,6 +349,6 @@ class CuteDslMxfp4W4A16Provider(CuteDslNvFp4W4A16Provider):
             row: ((out, row, _K_TILE), cluster, True)
             for _, row, out, cluster in _TILE_LADDER
         }
-        decode._decode_tactics = {16: ladder[16], 24: ladder[32], 32: ladder[64]}
+        decode._decode_tactics = {16: ladder[16]}
         decode.stage_row_bounds = tuple(decode._decode_tactics)
         return decode

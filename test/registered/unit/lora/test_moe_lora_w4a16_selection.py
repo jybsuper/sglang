@@ -359,7 +359,7 @@ def test_group_size_32_scales_rejected_after_postload():
         MoeLoraNvFp4A16QuantInfo.from_layer(small_k)
 
 
-def test_gb300_w4a16_decode_tactics_and_graph_reserve(monkeypatch):
+def test_sm103_w4a16_decode_tactics_and_graph_reserve(monkeypatch):
     from sglang.kernels.ops.lora.moe.activation import ActivationFn
     from sglang.srt import runtime_context
     from sglang.srt.lora.moe.base_gemm_provider.cutedsl_w4a16 import (
@@ -372,7 +372,7 @@ def test_gb300_w4a16_decode_tactics_and_graph_reserve(monkeypatch):
     base = cls.__new__(cls)
     base._w13 = torch.empty(0)
     base._gate_up_slices = 2
-    base._get_max_num_tiles = lambda n, k, experts, tile: experts + n * k // tile
+    base._get_max_num_tiles = lambda n, k, e, t: min(n * k, (n * k + (t - 1) * e) // t)
     base._moe_sort = lambda *args, **kwargs: None
     base.quant_info = SimpleNamespace(
         hidden_size=5120, intermediate_size=2304, num_local_experts=96, top_k=6
@@ -388,24 +388,23 @@ def test_gb300_w4a16_decode_tactics_and_graph_reserve(monkeypatch):
     flag = envs.SGLANG_DSV41_LORA_W4A16_DECODE_TACTICS
     assert flag.default is False
     with flag.override(True):
-        monkeypatch.setattr(torch.cuda, "get_device_name", lambda d: "NVIDIA B300")
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: (10, 0))
         assert base.for_dsv41_decode(layer) is base
-        monkeypatch.setattr(torch.cuda, "get_device_name", lambda d: "NVIDIA GB300")
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: (10, 3))
         decode = base.for_dsv41_decode(layer)
+        assert decode.stage_row_bounds == (16,)
+        layer.moe_ep_size = 2
+        assert base.for_dsv41_decode(layer) is base
+        layer.moe_ep_size = 4
         hf.model_type = "other"
         assert base.for_dsv41_decode(layer) is base
         hf.model_type = "deepseek_v41"
     with flag.override(False):
         assert base.for_dsv41_decode(layer) is base
     assert decode._w13 is base._w13
-    for n, default, tuned in (
-        (15, 8, 8),
-        (16, 8, 16),
-        (24, 16, 32),
-        (32, 16, 64),
-        (33, 16, 16),
-    ):
-        for p, tile in ((base, default), (decode, tuned)):
+    for n in range(1, 130):
+        default = 8 if n <= 16 else 16 if n <= 64 else 32
+        for p, tile in ((base, default), (decode, 16 if n == 16 else default)):
             state = p.prepare(
                 torch.empty(n, 5120, dtype=torch.bfloat16),
                 torch.zeros(n, 6, dtype=torch.int32),
@@ -431,9 +430,10 @@ def test_gb300_w4a16_decode_tactics_and_graph_reserve(monkeypatch):
         vendor="cutedsl_w4a16",
     )
     runner.physical_rank = 64
-    for limit in (17, 25, 33):
-        opts = dict(is_prefill=False, max_loras=2)
-        peak = max(runner.required_slab_bytes(n, **opts) for n in range(1, limit + 1))
+    opts = dict(is_prefill=False, max_loras=4)
+    peak = 0
+    for limit in range(1, 130):
+        peak = max(peak, runner.required_slab_bytes(limit, **opts))
         assert runner._max_slab_bytes_up_to(limit, **opts) == peak
 
 
