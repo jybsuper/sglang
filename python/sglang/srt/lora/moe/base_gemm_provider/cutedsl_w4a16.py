@@ -3,6 +3,7 @@ GEMM: one launch per stage, with its fused activation and finalize switched off.
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -68,6 +69,7 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         key="cutedsl_w4a16_nvfp4", quant_info_cls=MoeLoraNvFp4A16QuantInfo
     )
     derived_base_weights = "packed block-scale atoms"
+    _decode_tactics: dict[int, GemmTactic] = {}
 
     def __init__(self, quant_info: MoeLoraNvFp4A16QuantInfo):
         device = quant_info.w13_weight.device
@@ -181,7 +183,9 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
     def _tiling(self, num_tokens: int, top_k: int) -> tuple[GemmTactic, int]:
         """The tactic and its tile capacity for any routing of the pairs."""
         experts = self.quant_info.num_local_experts
-        tactic = tactic_for(expected_rows_per_expert(num_tokens * top_k, experts))
+        tactic = self._decode_tactics.get(num_tokens) or tactic_for(
+            expected_rows_per_expert(num_tokens * top_k, experts)
+        )
         return tactic, self._get_max_num_tiles(num_tokens, top_k, experts, tactic[0][1])
 
     def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
@@ -320,3 +324,31 @@ class CuteDslMxfp4W4A16Provider(CuteDslNvFp4W4A16Provider):
     contract = MoeBaseProviderContract(
         key="cutedsl_w4a16_mxfp4", quant_info_cls=MoeLoraMxfp4A16QuantInfo
     )
+
+    def for_dsv41_decode(self, layer) -> CuteDslMxfp4W4A16Provider:
+        from sglang.srt.environ import envs
+        from sglang.srt.lora.lora_config import is_dsv41_lora_config
+        from sglang.srt.runtime_context import get_spec, process_model_config
+
+        if (
+            not envs.SGLANG_DSV41_LORA_W4A16_DECODE_TACTICS.get()
+            or envs.SGLANG_LORA_MOE_CONFIG_DIR.get()
+            or (self.hidden_size, self.intermediate_size, self.quant_info.top_k)
+            != (5120, 2304, 6)
+            or (layer.moe_ep_size, layer.num_experts, self.num_local_experts)
+            != (4, 384, 96)
+            or "GB300" not in torch.cuda.get_device_name(self._w13.device)
+            or not is_dsv41_lora_config(process_model_config().hf_config)
+            or get_spec().speculative_algorithm is not None
+        ):
+            return self
+        # Bind once to the decode plan. Share packed weights and warmed kernels
+        # with prefill, but never change its row sort or stage capacities.
+        decode = copy.copy(self)
+        ladder = {
+            row: ((out, row, _K_TILE), cluster, True)
+            for _, row, out, cluster in _TILE_LADDER
+        }
+        decode._decode_tactics = {16: ladder[16], 24: ladder[32], 32: ladder[64]}
+        decode.stage_row_bounds = tuple(decode._decode_tactics)
+        return decode

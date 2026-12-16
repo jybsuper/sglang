@@ -99,6 +99,8 @@ class MoeBaseProvider:
     down_gemm_first: bool = False
     # Opt in to `beside_base` plan rows; set only where a served run showed a gain.
     routes_beside_base: bool = False
+    # Token counts where a larger row tile can require more slab than a wider batch.
+    stage_row_bounds: tuple[int, ...] = ()
 
     @property
     def num_local_experts(self) -> int:
@@ -118,8 +120,7 @@ class MoeBaseProvider:
 
     def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
         """Leading dims of a forward's row buffers, known before prepare(). Must not
-        shrink as num_tokens grows: the slab reserve evaluates only the widest
-        graph and the tile-rule bounds (MoeLoraRunner._max_slab_bytes_up_to)."""
+        shrink as num_tokens grows except after declared stage_row_bounds."""
         raise NotImplementedError
 
     def stage_specs(

@@ -1778,6 +1778,8 @@ class Envs:
 
     # Narrow the LoRA A tiles for DeepSeek V4.1 TP4/EP4 rank-64 decode.
     SGLANG_DSV41_LORA_SMALL_DECODE_TILES = EnvBool(False)
+    # GB300 EP4 MXFP4 W4A16 physical decode batches 16, 24 and 32 only.
+    SGLANG_DSV41_LORA_W4A16_DECODE_TACTICS = EnvBool(False)
     # Per-file overrides for packaged MoE LoRA plans, tiles, and base GEMM configs.
     SGLANG_LORA_MOE_CONFIG_DIR = EnvStr(None)
     # Opt in to BF16 activations for lora_cutedsl MXFP4 experts on Blackwell.

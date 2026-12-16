@@ -359,5 +359,83 @@ def test_group_size_32_scales_rejected_after_postload():
         MoeLoraNvFp4A16QuantInfo.from_layer(small_k)
 
 
+def test_gb300_w4a16_decode_tactics_and_graph_reserve(monkeypatch):
+    from sglang.kernels.ops.lora.moe.activation import ActivationFn
+    from sglang.srt import runtime_context
+    from sglang.srt.lora.moe.base_gemm_provider.cutedsl_w4a16 import (
+        CuteDslMxfp4W4A16Provider,
+    )
+    from sglang.srt.lora.moe.plan import resolve_plans
+    from sglang.srt.lora.moe.runner import MoeLoraRunner
+
+    cls = CuteDslMxfp4W4A16Provider
+    base = cls.__new__(cls)
+    base._w13 = torch.empty(0)
+    base._gate_up_slices = 2
+    base._get_max_num_tiles = lambda n, k, experts, tile: experts + n * k // tile
+    base._moe_sort = lambda *args, **kwargs: None
+    base.quant_info = SimpleNamespace(
+        hidden_size=5120, intermediate_size=2304, num_local_experts=96, top_k=6
+    )
+    layer = SimpleNamespace(moe_ep_size=4, num_experts=384)
+    hf = SimpleNamespace(model_type="deepseek_v41")
+    monkeypatch.setattr(
+        runtime_context, "process_model_config", lambda: SimpleNamespace(hf_config=hf)
+    )
+    monkeypatch.setattr(
+        runtime_context, "get_spec", lambda: SimpleNamespace(speculative_algorithm=None)
+    )
+    flag = envs.SGLANG_DSV41_LORA_W4A16_DECODE_TACTICS
+    assert flag.default is False
+    with flag.override(True):
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda d: "NVIDIA B300")
+        assert base.for_dsv41_decode(layer) is base
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda d: "NVIDIA GB300")
+        decode = base.for_dsv41_decode(layer)
+        hf.model_type = "other"
+        assert base.for_dsv41_decode(layer) is base
+        hf.model_type = "deepseek_v41"
+    with flag.override(False):
+        assert base.for_dsv41_decode(layer) is base
+    assert decode._w13 is base._w13
+    for n, default, tuned in (
+        (15, 8, 8),
+        (16, 8, 16),
+        (24, 16, 32),
+        (32, 16, 64),
+        (33, 16, 16),
+    ):
+        for p, tile in ((base, default), (decode, tuned)):
+            state = p.prepare(
+                torch.empty(n, 5120, dtype=torch.bfloat16),
+                torch.zeros(n, 6, dtype=torch.int32),
+                6,
+            )
+            out, cluster = (128, 1) if tile <= 16 else (256, 2)
+            assert state.tactic == ((out, tile, 256), (cluster, 1), True)
+            assert (state.rows,) == p.stage_rows(n, 6)
+
+    runner = MoeLoraRunner(
+        providers={"expert_major": decode, "route_major": base},
+        top_k=6,
+        routed_scaling_factor=1.5,
+    )
+    runner.plans = resolve_plans(
+        architecture="sm100",
+        is_shared_outer=True,
+        physical_rank=64,
+        activation=ActivationFn.SILU,
+        hidden_size=5120,
+        num_local_experts=96,
+        quant_family="mxfp4",
+        vendor="cutedsl_w4a16",
+    )
+    runner.physical_rank = 64
+    for limit in (17, 25, 33):
+        opts = dict(is_prefill=False, max_loras=2)
+        peak = max(runner.required_slab_bytes(n, **opts) for n in range(1, limit + 1))
+        assert runner._max_slab_bytes_up_to(limit, **opts) == peak
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

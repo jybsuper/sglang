@@ -283,6 +283,14 @@ class MoeLoraRunner:
                     quant_infos[quant_info_cls]
                 )
             providers[rows] = bound_providers[provider_cls]
+        if (
+            family == "mxfp4"
+            and vendor == "cutedsl_w4a16"
+            and is_shared_outer
+            and physical_rank == 64
+        ):
+            rows = plans[Phase.DECODE].base_gemm_rows
+            providers[rows] = providers[rows].for_dsv41_decode(base_layer)
         runner = cls(
             providers=providers,
             top_k=int(config.top_k),
@@ -584,7 +592,9 @@ class MoeLoraRunner:
         selected = self.plans.get(Phase.PREFILL if is_prefill else Phase.DECODE)
         candidates = [max_tokens]
         if selected is not None:
-            candidates.extend(b for b in selected.tiles.bounds if 0 < b < max_tokens)
+            provider = self.providers[selected.base_gemm_rows]
+            bounds = selected.tiles.bounds + provider.stage_row_bounds
+            candidates.extend(b for b in bounds if 0 < b < max_tokens)
         return max(
             self.required_slab_bytes(n, is_prefill=is_prefill, max_loras=max_loras)
             for n in candidates
