@@ -292,9 +292,9 @@ class TestFusedLowRatioCompress(CustomTestCase):
         override.install()
         cls.addClassCleanup(override.restore)
 
-    def _check_step(self, t, ratio: int, compressor_ops=None):
+    def _check_step(self, t, ratio: int, **kwargs):
         DeepseekV4AttnBackend._low_ratio_compress_fused(
-            t.backend, t.layer, t.x, t.req, t.pos, compressor_ops=compressor_ops
+            t.backend, t.layer, t.x, t.req, t.pos, **kwargs
         )
         ref_kv, ref_index = _reference(t, ratio)
         torch.cuda.synchronize()
@@ -336,7 +336,9 @@ class TestFusedLowRatioCompress(CustomTestCase):
             for result in (False, None):
                 with self.subTest(ratio=ratio, result=result):
                     self._check_step(
-                        _build(32, ratio, seed=132 + ratio), ratio, DecliningOps(result)
+                        _build(32, ratio, seed=132 + ratio),
+                        ratio,
+                        compressor_ops=DecliningOps(result),
                     )
 
     def test_pair_state_survives_the_next_decode_step(self):
@@ -361,6 +363,22 @@ class TestFusedLowRatioCompress(CustomTestCase):
         t.x.normal_()
         self._check_step(t, 2)
         self.assertTrue(torch.equal(state, expected_state))
+
+    def test_prefill_graph_break_uses_live_rows(self):
+        n, bucket = 193, 208
+        for ratio in (1, 2):
+            with self.subTest(ratio=ratio):
+                t = _build(n, ratio, seed=193)
+                core = t.backend.forward_metadata.core_metadata
+                core.raw_out_loc = F.pad(core.raw_out_loc, (0, bucket - n))
+                core.c1_out_loc = core.c2_out_loc = F.pad(t.out_loc, (0, bucket - n))
+                # One live token per request. Only the graph metadata is padded.
+                starts = t.req.int()
+                self._check_step(
+                    t, ratio, extend_offsets=(starts, torch.ones_like(starts))
+                )
+                self.assertEqual(core.raw_out_loc.numel(), bucket)
+                self.assertEqual(getattr(core, f"c{ratio}_out_loc").numel(), bucket)
 
     def test_padded_rows_publish_nothing(self):
         """A padded graph suffix carries raw_out_loc == 0 and out_loc == 0, which

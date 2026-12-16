@@ -15,6 +15,7 @@ from sglang.kernels.ops.lora.dense.kv_b_lora_absorbed import (  # noqa: E402
     step_b_q_fwd,
     step_b_v_fwd,
 )
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.backend.base_backend import _compute_moe_lora_info  # noqa: E402
 from sglang.srt.lora.dense import mla_correction  # noqa: E402
 from sglang.srt.lora.dense.runner import DenseLoraRunner  # noqa: E402
@@ -186,6 +187,35 @@ def test_grouped_wo_a_correction(decode):
     out = mla_correction.apply_correction(prepared, base.clone())
     expected = base.float() + _reference(x, a, b, slots, "v", qk_nope=0)
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("tokens", [1, 32, 33])
+def test_wo_a_decode_shrink_tile(tokens):
+    ranks = [64, 16, 0, 32]
+    info, slots = _batch(True, tokens=tokens, ranks=ranks)
+    engine = _engine(info, slots, True)
+    a, b = _pool(67, 2, qk_nope=0, v_dim=1024, kv=4096, ranks=ranks)
+    layer = _attention(engine, info, a, b).kv_b_proj
+    x = torch.randn(tokens, 2, 4096, device=DEVICE, dtype=DTYPE)
+    base = torch.randn(tokens, 2, 1024, device=DEVICE, dtype=DTYPE)
+
+    engine.architecture = "sm100"
+
+    def run(enabled, tile):
+        with envs.SGLANG_DSV41_LORA_SMALL_DECODE_TILES.override(enabled):
+            prepared = mla_correction.prepare_grouped_correction(layer, x)
+        assert prepared.plan.a_tiles["BLOCK_SIZE_N"] == tile
+        out = mla_correction.apply_correction(prepared, base.clone())
+        # Inactive slots and columns beyond the live rank are not written.
+        live = [ranks[i] if i >= 0 else 0 for i in slots]
+        widths = torch.tensor(live, device=DEVICE).repeat_interleave(2)
+        active = torch.arange(64, device=DEVICE) < widths[:, None]
+        return out, prepared.bridge[active]
+
+    reference, bridge = run(False, 64)
+    actual, shrink = run(True, 16 if tokens <= 32 else 64)
+    assert torch.equal(shrink.view(torch.int16), bridge.view(torch.int16))
+    assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
 
 
 @pytest.mark.parametrize("mode", ["eager", "decode_graph", "prefill_graph"])

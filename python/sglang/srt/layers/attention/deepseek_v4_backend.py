@@ -1223,9 +1223,9 @@ class DSV4Metadata:
 
     # Set only on the metadata built for the late layers under bounded SWA replay.
     late_layer_tail: Optional[LateLayerTail] = None
-    # Captured with the late layers on a tail block (decoder SWA bounded replay
-    # inside the prefill CUDA graph); replay rebuilds the tail metadata iff set.
-    prefill_graph_tail: bool = False
+    # Physical tail rows captured by this graph, or zero without bounded replay.
+    # Different variants of the same prefill shape can have different capacities.
+    prefill_graph_tail_rows: int = 0
     # Set when MLP sync padded this eager extend to a multiple of attention TP;
     # the metadata then covers only the leading real rows.
     real_num_tokens: Optional[int] = None
@@ -1972,7 +1972,7 @@ class DeepseekV4AttnBackend(
         self,
         forward_batch: ForwardBatch,
         *,
-        for_prefill_graph: bool = False,
+        graph_tail_rows: int = 0,
         max_seq_len_override: Optional[int] = None,
     ) -> DSV4Metadata:
         extend_lens_cpu = forward_batch.extend_seq_lens_cpu
@@ -1998,7 +1998,7 @@ class DeepseekV4AttnBackend(
             extend_lens_cpu[0] - tail_lens_cpu[0] if len(extend_lens_cpu) == 1 else None
         )
         graph_tail = None
-        if for_prefill_graph:
+        if graph_tail_rows:
             # Captured segments gather/scatter through persistent buffers of a
             # fixed capacity: real rows first, padding rows gather row 0 and
             # scatter to a dummy row past the extend.
@@ -2007,10 +2007,7 @@ class DeepseekV4AttnBackend(
                 "support prefill CP"
             )
             real_rows = int(sum(tail_lens_cpu))
-            # The block is sized per captured shape: a shape of N tokens can
-            # never hold more than N tail rows, so small shapes get small
-            # blocks and only the shapes past the request cap use the full one.
-            cap = self._prefill_graph_tail_block_rows(forward_batch)
+            cap = graph_tail_rows
             assert real_rows <= cap, (real_rows, cap)
             idx_buf, pos_buf, scatter_buf, swa_buf, loc_buf = (
                 buf[:cap]
@@ -3367,7 +3364,7 @@ class DeepseekV4AttnBackend(
         return metadata
 
     def init_forward_metadata_for_breakable_cuda_graph_capture(
-        self, forward_batch: ForwardBatch
+        self, forward_batch: ForwardBatch, *, tail_rows: int = 0
     ):
         max_seq_len = self._prefill_graph_context_width(forward_batch)
         self.forward_metadata = self._build_forward_metadata(
@@ -3389,7 +3386,10 @@ class DeepseekV4AttnBackend(
         )
         if self.low_ratios == (1, 2):
             self._share_bcg_low_ratio_index_buffers(self.forward_metadata.core_metadata)
-        self.forward_metadata.prefill_graph_tail = with_tail
+        if with_tail:
+            capacity = self._prefill_graph_tail_block_rows(forward_batch)
+            assert 0 <= tail_rows <= capacity
+            self.forward_metadata.prefill_graph_tail_rows = tail_rows or capacity
         self.tail_forward_metadata = (
             self._prefill_graph_tail_metadata(forward_batch, max_seq_len)
             if with_tail
@@ -3500,7 +3500,7 @@ class DeepseekV4AttnBackend(
         self._activate_request_window()
         self.tail_forward_metadata = (
             self._prefill_graph_tail_metadata(metadata_batch, max_seq_len)
-            if capture_metadata.prefill_graph_tail
+            if capture_metadata.prefill_graph_tail_rows
             else None
         )
 
@@ -3511,10 +3511,10 @@ class DeepseekV4AttnBackend(
         tail block size (shared by every captured shape of that size), refreshed
         in place like the full metadata, since the captured low-ratio
         compressors and indexers read its tensors by address."""
+        rows = self.forward_metadata.prefill_graph_tail_rows
         fresh = self._build_late_layer_tail_metadata(
-            forward_batch, for_prefill_graph=True, max_seq_len_override=max_seq_len
+            forward_batch, graph_tail_rows=rows, max_seq_len_override=max_seq_len
         )
-        rows = self._prefill_graph_tail_block_rows(forward_batch)
         held = self._bcg_tail_metadata.get(rows)
         if held is None:
             self._bcg_tail_metadata[rows] = fresh
@@ -3995,6 +3995,14 @@ class DeepseekV4AttnBackend(
             proj = compressor.project_fused(x) if projected is None else projected
             out_loc = core.c2_out_loc
 
+        # A prefill graph break passes only live rows, while the KV and
+        # index-K locations in the shared metadata still span the bucket.
+        raw_out_loc = core.raw_out_loc
+        if extend_offsets is not None and raw_out_loc.shape[0] > pos.shape[0]:
+            raw_out_loc = raw_out_loc[: pos.shape[0]]
+            if out_loc is not None:
+                out_loc = out_loc[: pos.shape[0]]
+
         indexer = layer.indexer
         owns_k = indexer is not None and indexer.owns_k
         split_index_k = owns_k and pool.low_ratio_index_k_is_split(layer_id)
@@ -4011,7 +4019,7 @@ class DeepseekV4AttnBackend(
                 freqs_cis=freqs_cis,
                 pos=pos,
                 req=req,
-                raw_out_loc=core.raw_out_loc,
+                raw_out_loc=raw_out_loc,
                 out_loc=out_loc,
                 kv_cache=kv_cache,
                 index_k_cache=index_k_cache,
@@ -4030,7 +4038,7 @@ class DeepseekV4AttnBackend(
                 proj,
                 compressor.norm.weight.data,
                 pos,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
@@ -4047,7 +4055,7 @@ class DeepseekV4AttnBackend(
                 compressor.norm.weight.data,
                 pos,
                 req,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,

@@ -7,7 +7,7 @@ Only B has per-head slices. Decode overlaps the grouped shrink with the base BMM
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 
 import torch
@@ -15,6 +15,7 @@ import torch
 from sglang.kernels.ops.lora.common.lora_a import grouped_lora_a
 from sglang.kernels.ops.lora.common.lora_b import grouped_lora_b, slice_geometry
 from sglang.kernels.ops.lora.common.route_view import RouteView
+from sglang.srt.environ import envs
 from sglang.srt.lora.dense.plan import DensePlan, Overlap
 from sglang.srt.lora.utils import Phase
 
@@ -47,7 +48,7 @@ class _Prepared:
     done: torch.cuda.Event | None = None
 
 
-def _prepare(layer, x, side, *, v_slice=None):
+def _prepare(layer, x, side, *, v_slice=None, plan=None):
     runner = layer.lora_backend.runner
     a, b = layer.A_buffer, layer.B_buffer
     tokens, heads, input_dim = x.shape
@@ -58,7 +59,7 @@ def _prepare(layer, x, side, *, v_slice=None):
         shrink_weight = a
         start, width = v_slice if v_slice is not None else (0, b.shape[1] // heads)
         expand_weight = _b_slice_per_head(b, heads, start, width)
-    plan = _mla_plan(runner.phase)
+    plan = plan or _mla_plan(runner.phase)
     workspace = runner.workspace
     # A reshape may copy; keep it before ready so side-stream reads are ordered.
     flat_input = x.reshape(tokens * heads, input_dim)
@@ -141,6 +142,26 @@ def prepare_v_correction(attn_module, attn_output):
     )
 
 
+@cache
+def _wo_a_decode_plan():
+    # With two groups and few tokens the shrink has only 2–4 live CTAs.
+    # Split N across four CTAs per row tile without changing the K reduction.
+    plan = _mla_plan(Phase.DECODE)
+    return replace(plan, a_tiles={**plan.a_tiles, "BLOCK_SIZE_N": 16})
+
+
 def prepare_grouped_correction(layer, x):
     """DeepSeek V4 wo_a shares A across groups and uses each group's full B block."""
-    return _prepare(layer, x, "v")
+    runner = layer.lora_backend.runner
+    plan = None
+    if (
+        runner.phase is Phase.DECODE
+        and runner.architecture == "sm100"
+        and x.shape[0] <= 32
+        and x.shape[1:] == (2, 4096)
+        and layer.A_buffer.shape[1] == 64
+        and layer.B_buffer.shape[1:] == (2048, 64)
+        and envs.SGLANG_DSV41_LORA_SMALL_DECODE_TILES.get()
+    ):
+        plan = _wo_a_decode_plan()
+    return _prepare(layer, x, "v", plan=plan)

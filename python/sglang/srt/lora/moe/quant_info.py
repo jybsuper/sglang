@@ -418,6 +418,98 @@ class MoeLoraNvFp4A16QuantInfo(MoeLoraBlockScaledQuantInfo):
         )
 
 
+def _mxfp4_w4a16_scales(weight, scale, name):
+    """Keep E2M1 bytes; each E8M0 group becomes two E4M3 groups with one expert gain."""
+    from sglang.kernels.ops.lora.moe.quant_blockscaled import pack_scale_atoms
+
+    if weight.dtype not in (torch.int8, torch.uint8) or weight.shape != (
+        *scale.shape[:-1],
+        scale.shape[-1] * 16,
+    ):
+        raise ValueError(f"{name}: expected packed MXFP4 weights with group-32 scales")
+
+    raw = scale.view(torch.uint8)
+    lo = raw.amin((1, 2)).int()
+    hi = raw.amax((1, 2)).int()
+    # One power of two across all rows, including both halves of W13.
+    # Favor normal E4M3 powers [-6, 8], using [-9, -7] only if needed.
+    shift = torch.maximum(hi - 127 - 8, (lo - 127 + 6).clamp_max(0))
+    alpha = torch.exp2(shift.float())
+    local = torch.exp2(raw.float() - (127 + shift[:, None, None])).to(
+        torch.float8_e4m3fn
+    )
+    # One host decision per projection at bind time. No weight reads unless
+    # an expert exceeds the E4M3 envelope, and no checks during forward.
+    exact = (
+        local.float() * alpha[:, None, None] == raw.view(torch.float8_e8m0fnu).float()
+    ).all((1, 2))
+    valid = (hi <= 252) & (hi - lo <= 17) & exact
+    if not valid.all():
+        corrected = None
+        for i in (~valid).nonzero().flatten().tolist():
+            if hi[i] == 255:
+                raise ValueError(f"{name}: expert {i} has invalid E8M0 scale 255")
+            blocks = weight[i].view(torch.uint8).view(*raw[i].shape, 16)
+            if hi[i] > 252:
+                # E8M0 exponents 126 and 127 overflow BF16 starting at
+                # E2M1 magnitudes 4 and 2 respectively (codes 6 and 4).
+                high = raw[i] > 252
+                pairs = blocks[high]
+                max_code = torch.maximum(pairs & 7, (pairs >> 4) & 7).amax(-1)
+                if (max_code >= torch.where(raw[i][high] == 253, 6, 4)).any():
+                    raise ValueError(f"{name}: expert {i} has non-finite BF16 weights")
+                if exact[i] and hi[i] - lo[i] <= 17:
+                    continue
+            # Ignore a scale only if its group contains exclusively signed zeros.
+            active = (blocks & 0x77).any(-1).bool()
+            values = raw[i][active]
+            if hi[i] - lo[i] <= 17 or (
+                values.numel() and values.amax().int() - values.amin().int() > 17
+            ):
+                raise ValueError(
+                    f"{name}: expert {i} cannot represent MXFP4 scales exactly "
+                    "in E4M3; use --moe-runner-backend lora_marlin"
+                )
+            if corrected is None:
+                corrected = raw.clone()
+            corrected[i].masked_fill_(~active, values.amin() if values.numel() else 127)
+        if corrected is not None:
+            return _mxfp4_w4a16_scales(weight, corrected, name)
+    packed = pack_scale_atoms(local.view(torch.uint8).repeat_interleave(2, dim=-1))
+    return packed, alpha
+
+
+class MoeLoraMxfp4A16QuantInfo(MoeLoraNvFp4A16QuantInfo):
+    """Convert only scales at layer binding. The NVFP4 W4A16 launch is unchanged."""
+
+    @classmethod
+    def from_layer(cls, base_layer: FusedMoE) -> MoeLoraMxfp4A16QuantInfo:
+        for name in ("w13", "w2"):
+            scale = getattr(base_layer, f"{name}_weight_scale_inv")
+            if (
+                scale.dtype not in (torch.float8_e8m0fnu, torch.uint8)
+                or getattr(base_layer, f"{name}_blockscale_swizzled", None) is not None
+            ):
+                raise ValueError(f"{name}: MXFP4 W4A16 requires raw E8M0 scales")
+        src = MoeLoraMxfp4QuantInfo.from_layer(base_layer)
+        w13, alpha13 = _mxfp4_w4a16_scales(src.w13_weight, src.w13_scale, "w13")
+        w2, alpha2 = _mxfp4_w4a16_scales(src.w2_weight, src.w2_scale, "w2")
+        return cls(
+            w13_weight=src.w13_weight,
+            w2_weight=src.w2_weight,
+            w13_scale=w13,
+            w2_scale=w2,
+            scales_packed=True,
+            w13_global_scale=alpha13,
+            w2_global_scale=alpha2,
+            elements_per_byte=2,
+            num_local_experts=src.num_local_experts,
+            hidden_size=src.hidden_size,
+            intermediate_size=src.intermediate_size,
+            top_k=int(base_layer.moe_runner_config.top_k),
+        )
+
+
 StandardLayoutQuantInfo = (
     MoeLoraBf16QuantInfo
     | MoeLoraFp8QuantInfo

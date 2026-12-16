@@ -54,6 +54,11 @@ def resolve_vendor(family: str, vendor: str, base_layer: FusedMoE) -> str:
             fallback,
         )
         vendor = fallback
+    if family == "mxfp4" and vendor == "cutedsl":
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_LORA_MXFP4_W4A16.get():
+            return "cutedsl_w4a16"
     if family == "nvfp4" and vendor == "cutedsl":
         from sglang.srt.lora.moe.quant_info import nvfp4_keeps_bf16_activations
 

@@ -759,6 +759,8 @@ def resolve_plans(
     act_scale: str = "static",
 ) -> dict[Phase, SelectedPlan]:
     """``act_scale`` is the base layer's mode: ``static`` except per-token NVFP4."""
+    from sglang.srt.environ import envs
+
     table = _load_plans(architecture)
     layout_name = "shared" if is_shared_outer else "per_expert"
     in_domain = table.domain.admits(
@@ -801,6 +803,30 @@ def resolve_plans(
                 f"no MoE LoRA plan row matches ({layout_name}, {phase.value}) "
                 f"on {architecture}"
             )
+        rules = row.tiles
+        if (
+            (row.name, vendor)
+            in (
+                ("decode.shared.marlin", "marlin"),
+                ("decode.shared", "cutedsl_w4a16"),
+            )
+            and architecture == "sm100"
+            and quant_family == "mxfp4"
+            and (hidden_size, num_local_experts, physical_rank) == (5120, 96, 64)
+            and envs.SGLANG_DSV41_LORA_SMALL_DECODE_TILES.get()
+            and not envs.SGLANG_LORA_MOE_CONFIG_DIR.get()
+        ):
+            # decode.shared has a separate first rule for ranks <= 32.
+            sites = next(
+                r.sites
+                for r in rules
+                if r.max_rank is None or physical_rank <= r.max_rank
+            )
+            # Split only N. Grouped down-A uses tl.dot, which requires N >= 16.
+            n = 16 if row.plan.down_a_family is AFamily.GROUPED else 8
+            down_a = {**sites["down_a"], "BLOCK_SIZE_N": n}
+            small = _TileRuleModel(max_tokens=32, sites={**sites, "down_a": down_a})
+            rules = [small, *rules]
         selected[phase] = SelectedPlan(
             name=row.name,
             base_gemm_rows=row.base_gemm_rows,
@@ -809,6 +835,6 @@ def resolve_plans(
                 activation=activation,
                 is_shared_outer=is_shared_outer,
             ),
-            tiles=_tile_table(row.tiles, physical_rank),
+            tiles=_tile_table(rules, physical_rank),
         )
     return selected

@@ -225,6 +225,79 @@ class TestPrefillGraphTailCapacity(CustomTestCase):
         backend.model_runner = SimpleNamespace(spec_algorithm=SpeculativeAlgorithm.NONE)
         return backend
 
+    def test_lora_tail_variant_uses_live_rows_and_requires_capture(self):
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            PrefillCudaGraphRunner,
+        )
+        from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+        runner = object.__new__(PrefillCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(attn_backend=self._backend(4096))
+        runner._capture_chunked_prefix = False
+        full = ShapeKey(4096)
+        small = ShapeKey(4096, attention_variant="swa_tail:512")
+        runner.attn_metadata_buffers = {full: object(), small: object()}
+
+        def key(lens, starts=None, capture=CaptureHiddenMode.NULL):
+            batch = _batch(lens, starts, capture)
+            batch.forward_mode = ForwardMode.EXTEND
+            return runner._shape_key(4096, batch)
+
+        self.assertEqual(key([3255]), full)
+        runner._capture_small_tail = True
+        self.assertEqual(key([800] * 4), small)
+        self.assertEqual(key([800] * 4 + [1]), full)
+        self.assertEqual(key([3255], starts=[0]), full)
+        self.assertEqual(key([3255], capture=CaptureHiddenMode.FULL), full)
+        self.assertEqual(key([3255]), small)
+        del runner.attn_metadata_buffers[small]
+        self.assertEqual(key([3255]), full)
+
+    def test_tail_variants_refresh_their_own_metadata_on_shared_buffers(self):
+        backend = self._backend(4096)
+        backend.encoder_row_floor = None
+        backend.low_ratios = ()
+        backend._bcg_tail_metadata = {}
+        backend._bcg_tail_buffers = None
+        backend.token_to_kv_pool = SimpleNamespace(
+            request_window=None, translate_loc_from_full_to_swa=lambda loc: loc
+        )
+        backend._prefill_graph_context_width = lambda batch: 4096
+
+        def metadata(*args, **kwargs):
+            return deepseek_v4_backend.DSV4Metadata(MagicMock(), None)
+
+        backend._build_forward_metadata = metadata
+        backend.init_forward_metadata_prefill = metadata
+
+        def batch(n):
+            fb = _batch([n])
+            fb.forward_mode = ForwardMode.EXTEND
+            fb.positions = torch.arange(4096)
+            fb.out_cache_loc = fb.positions + 1
+            fb.seq_lens = fb.seq_lens_cpu = torch.tensor([n])
+            fb.req_pool_indices = torch.tensor([0])
+            return fb
+
+        capture = backend.init_forward_metadata_for_breakable_cuda_graph_capture
+        replay = backend.prepare_forward_metadata_for_breakable_cuda_graph_replay
+        full = capture(batch(4096))
+        small = capture(batch(4096), tail_rows=512)
+        held = backend.tail_forward_metadata
+        first = held.late_layer_tail.token_indices
+        replay(full, batch(3255))
+        self.assertEqual(
+            backend.tail_forward_metadata.late_layer_tail.token_indices.numel(), 4096
+        )
+        replay(small, batch(3100))
+        self.assertIs(backend.tail_forward_metadata, held)
+        tail = held.late_layer_tail
+        self.assertEqual(tail.token_indices.data_ptr(), first.data_ptr())
+        self.assertEqual(tail.token_indices.numel(), 512)
+        self.assertEqual(tail.token_indices[SWA_WINDOW - 1], 3099)
+        self.assertTrue((tail.scatter_indices[SWA_WINDOW:] == 4096).all())
+        self.assertTrue((tail.swa_out_cache_loc[SWA_WINDOW:] == 0).all())
+
     def _both(
         self, extend_lens, capacity, starts=None, full=False, prefix=None, resets=None
     ):

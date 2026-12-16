@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from sglang.kernels.ops.lora.moe.activation import ActivationFn
+from sglang.srt.environ import envs
 from sglang.srt.lora.moe import plan as ep
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -51,6 +52,38 @@ def _select(family, vendor, rank, *, shared=False, experts=256, act_scale="stati
         num_local_experts=experts,
         act_scale=act_scale,
     )
+
+
+@pytest.mark.parametrize("vendor,n", [("marlin", 8), ("cutedsl_w4a16", 16)])
+def test_small_decode_tiles_only_change_shared_mxfp4_down_a(vendor, n):
+    def pick(rank=64, experts=96, vendor=vendor):
+        return ep.resolve_plans(
+            architecture="sm100",
+            quant_family="mxfp4",
+            vendor=vendor,
+            physical_rank=rank,
+            hidden_size=5120,
+            num_local_experts=experts,
+            is_shared_outer=True,
+            activation=ActivationFn.SILU,
+        )[ep.Phase.DECODE].tiles
+
+    def controls():
+        return [
+            t.config_for(1)
+            for t in (pick(32), pick(128), pick(experts=48), pick(vendor="cutedsl"))
+        ]
+
+    with envs.SGLANG_DSV41_LORA_SMALL_DECODE_TILES.override(False):
+        original = pick().config_for(32)
+        unchanged = controls()
+    with envs.SGLANG_DSV41_LORA_SMALL_DECODE_TILES.override(True):
+        tiles = pick()
+        assert tiles.config_for(32) == replace(
+            original, down_a={**original.down_a, "BLOCK_SIZE_N": n}
+        )
+        assert tiles.config_for(33) == original
+        assert controls() == unchanged
 
 
 def test_shared_decode_plan_respects_vendor_and_family():

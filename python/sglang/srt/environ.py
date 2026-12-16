@@ -1553,6 +1553,8 @@ class Envs:
     # adapter-free batches next to the adapter graph (two graphs per batch
     # size); off by default.
     SGLANG_ENABLE_LORA_DUAL_GRAPH = EnvBool(False)
+    # Experimental extra DSV4.1 LoRA prefill graphs with a 512-row decoder tail.
+    SGLANG_DSV41_LORA_TAIL_BUCKETS = EnvBool(False)
     # SGLang needs to know FlashInfer NVFP4 4over6 config to compute the global scale factor.
     FLASHINFER_NVFP4_4OVER6 = EnvBool(False)
     FLASHINFER_NVFP4_4OVER6_E4M3_USE_256 = EnvBool(False)
@@ -1774,8 +1776,12 @@ class Envs:
     # device only, matching how the nvcc path pins -gencode to this GPU.
     SGLANG_SAIL_GPU_ARCH = EnvStr("native")
 
+    # Narrow the LoRA A tiles for DeepSeek V4.1 TP4/EP4 rank-64 decode.
+    SGLANG_DSV41_LORA_SMALL_DECODE_TILES = EnvBool(False)
     # Per-file overrides for packaged MoE LoRA plans, tiles, and base GEMM configs.
     SGLANG_LORA_MOE_CONFIG_DIR = EnvStr(None)
+    # Opt in to BF16 activations for lora_cutedsl MXFP4 experts on Blackwell.
+    SGLANG_LORA_MXFP4_W4A16 = EnvBool(False)
     # Per-file overrides for dense LoRA plan tables.
     SGLANG_LORA_DENSE_CONFIG_DIR = EnvStr(None)
     # Root of the csgmv_configs tuning tables; defaults to the packaged directory.

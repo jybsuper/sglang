@@ -63,6 +63,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_kimi_k31, is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -206,6 +207,8 @@ _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR = 2
 # Prefix attention adds one loop body per chunk to the captured topology, so
 # capture a small geometric set and round each replay up to the nearest one.
 _CHUNKED_PREFIX_VARIANTS = (1, 2, 4, 8, 16)
+_SMALL_TAIL_ROWS = 512
+_SMALL_TAIL_VARIANT = f"swa_tail:{_SMALL_TAIL_ROWS}"
 
 
 def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int]:
@@ -413,6 +416,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
     _is_breakable_backend = False
+    _capture_small_tail = False
     dllm_attention = None
 
     @property
@@ -807,6 +811,19 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         self.attn_metadata_buffers: Optional[Dict[ShapeKey, object]] = (
             {} if self.use_captured_attn_metadata else None
+        )
+        self._capture_small_tail = (
+            self.is_dsv41_model
+            and self._capture_lora
+            and self.use_captured_attn_metadata
+            and envs.SGLANG_DSV41_LORA_TAIL_BUCKETS.get()
+            and is_cuda()
+            and not model_runner.is_draft_worker
+            and get_parallel().attn_cp_size == get_parallel().attn_dp_size == 1
+            and get_parallel().tp_size == get_parallel().moe_ep_size == 4
+            and getattr(
+                model_runner.attn_backend, "enable_decoder_swa_bounded_replay", False
+            )
         )
 
         # BCG and Full CG capture only the transformer body (layer_model.forward),
@@ -1288,6 +1305,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _shape_key(self, num_tokens: int, forward_batch: ForwardBatch) -> ShapeKey:
+        if self._capture_small_tail:
+            small = ShapeKey(size=num_tokens, attention_variant=_SMALL_TAIL_VARIANT)
+            if small in self.attn_metadata_buffers:
+                rows = self.model_runner.attn_backend.late_layer_num_tokens(
+                    forward_batch
+                )
+                if rows <= _SMALL_TAIL_ROWS:
+                    return small
         variant = None
         if self._capture_chunked_prefix:
             prefix_lens = forward_batch.extend_prefix_lens_cpu
@@ -1474,10 +1499,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if not self.use_captured_attn_metadata:
                 attn_backend.init_forward_metadata(forward_batch)
                 return
+            init = attn_backend.init_forward_metadata_for_breakable_cuda_graph_capture
             metadata = (
-                attn_backend.init_forward_metadata_for_breakable_cuda_graph_capture(
-                    forward_batch
-                )
+                init(forward_batch, tail_rows=_SMALL_TAIL_ROWS)
+                if shape_key.attention_variant == _SMALL_TAIL_VARIANT
+                else init(forward_batch)
             )
             assert self.attn_metadata_buffers is not None
             self.attn_metadata_buffers[shape_key] = metadata
@@ -2030,6 +2056,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         dp_flags = get_flags().dp
         dp_flags.prefill_graph_shape_has_rank_barrier = False
         self.capture_one_shape(num_tokens)
+        if self._capture_small_tail and num_tokens in (2048, 3328, 4096, 8192):
+            full = self.attn_metadata_buffers[ShapeKey(size=num_tokens)]
+            if full.prefill_graph_tail_rows > _SMALL_TAIL_ROWS:
+                self.capture_one_shape(num_tokens, small_tail=True)
         if self._capture_chunked_prefix:
             for captured_n in self._prefix_capture_variants:
                 self.capture_one_shape(
@@ -2105,12 +2135,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if prepare is not None:
             prepare(forward_batch)
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(
+        self, size: int, *, prefix_num_chunks: int = 0, small_tail: bool = False
+    ) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
         num_tokens = size
         forward_batch, attn_backend = self.capture_prepare(num_tokens)
+        # FULL hidden states or multiple context-limited synthetic requests can
+        # require more than one small block even during capture.
+        if (
+            small_tail
+            and attn_backend.late_layer_num_tokens(forward_batch) > _SMALL_TAIL_ROWS
+        ):
+            return
         self._prepare_model_for_capture_batch(forward_batch)
         if self.enable_cp_bcg_capture:
             assert self.prefill_cp_bcg_input is not None
@@ -2132,6 +2171,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             lora_manager.prepare_lora_batch(forward_batch)
         shape_key = ShapeKey(
             size=num_tokens,
+            attention_variant=_SMALL_TAIL_VARIANT if small_tail else None,
             variant_label=(
                 _chunked_prefix_variant(prefix_num_chunks)
                 if prefix_num_chunks
