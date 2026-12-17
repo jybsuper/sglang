@@ -24,7 +24,7 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 import unittest
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
@@ -575,10 +575,10 @@ class TestTailBreakCaptureGate(CustomTestCase):
         """A DP rank whose prefill-graph bucket keeps the tail inline never reaches
         the TP-group barriers a tail-graph capture waits at, so a break must not
         capture on such a step (every rank's MegaMoE then hung); it runs eagerly."""
-        for every_rank in (False, True):
+        for every_rank, fail in ((False, False), (True, False), (True, True)):
             gate = {"every_rank_reaches_rank_barrier": True} if every_rank else {}
             with (
-                self.subTest(every_rank=every_rank),
+                self.subTest(every_rank=every_rank, fail=fail),
                 get_parallel().override(attn_dp_size=1, attn_cp_size=1),
                 get_flags().dp.override(capturing_prefill_graph=False, **gate),
             ):
@@ -616,16 +616,23 @@ class TestTailBreakCaptureGate(CustomTestCase):
                     _log_uncaptured_break=Mock(),
                     _write_bridge=Mock(),
                 )
-                backend = SimpleNamespace(
+                graph_batch = object()
+                exits = [call.exit_late_layer_tail(None, batch)]
+                outcome = nullcontext()
+                if fail:
+                    recorded.graph.replay.side_effect = RuntimeError("tail failed")
+                    outcome = self.assertRaisesRegex(RuntimeError, "tail failed")
+                    exits.append(call.prefill_graph_exit_late_layer_tail(graph_batch))
+                backend = Mock(
                     forward_metadata=SimpleNamespace(late_layer_tail=tail),
-                    exit_late_layer_tail=Mock(),
+                    prefill_graph_replay_batch=batch,
                 )
                 with (
                     patch.object(replay_tail, "get_attn_backend", return_value=backend),
                     patch.object(
                         replay_tail,
                         "get_tc_piecewise_forward_context",
-                        return_value=SimpleNamespace(forward_batch=batch),
+                        return_value=SimpleNamespace(forward_batch=graph_batch),
                     ),
                     patch.object(
                         replay_tail,
@@ -638,6 +645,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                         ".graph_pool_replay_scope",
                         nullcontext,
                     ),
+                    outcome,
                 ):
                     replay_tail._tail_layers_in_prefill_graph(
                         tail_layers,
@@ -653,6 +661,10 @@ class TestTailBreakCaptureGate(CustomTestCase):
                         batch.input_ids,
                         batch.input_ids,
                     )
+                self.assertEqual(backend.method_calls, exits)
+                self.assertIsNone(backend.prefill_graph_replay_batch)
+                if fail:
+                    continue
                 outputs = tail_layers._write_bridge.call_args.kwargs["outputs"]
                 if every_rank:
                     # Largest bucket first, down to this step's.

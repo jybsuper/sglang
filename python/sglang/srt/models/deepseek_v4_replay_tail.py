@@ -790,6 +790,27 @@ def _enter_eager_tail_in_prefill_graph(
     return saved, forward_batch
 
 
+@contextmanager
+def _prefill_graph_tail_scope(backend, source_kv_layer_id: Optional[int]):
+    graph_batch = get_tc_piecewise_forward_context().forward_batch
+    try:
+        # Row-bucket graphs capture behind TP-group barriers.
+        note_rank_barrier_in_prefill_graph()
+        saved, batch = _enter_eager_tail_in_prefill_graph(
+            backend, graph_batch, source_kv_layer_id
+        )
+        try:
+            yield batch
+        finally:
+            backend.exit_late_layer_tail(saved, batch)
+    except BaseException:
+        # A failed break skips the outer graph's paired exit break.
+        backend.prefill_graph_exit_late_layer_tail(graph_batch)
+        raise
+    finally:
+        backend.prefill_graph_replay_batch = None
+
+
 def _tail_layers_in_prefill_graph(
     tail_layers: DecoderReplayTail,
     rebuild: Callable[[List[torch.Tensor]], HcState],
@@ -804,13 +825,8 @@ def _tail_layers_in_prefill_graph(
     input_ids: torch.Tensor,
     input_ids_global: torch.Tensor,
 ) -> None:
-    # Its row-bucket graphs capture behind TP-group barriers.
-    note_rank_barrier_in_prefill_graph()
     backend = get_attn_backend()
-    saved, forward_batch = _enter_eager_tail_in_prefill_graph(
-        backend, get_tc_piecewise_forward_context().forward_batch, source_kv_layer_id
-    )
-    try:
+    with _prefill_graph_tail_scope(backend, source_kv_layer_id) as forward_batch:
         tail = backend.forward_metadata.late_layer_tail
         # The graph's rows are padded to its shape; the tail indexes live rows.
         num_tokens = forward_batch.input_ids.shape[0]
@@ -871,9 +887,6 @@ def _tail_layers_in_prefill_graph(
         tail_layers._write_bridge(
             bridge_key, block_rows, bridge, outputs=[residual, pre, *aux]
         )
-    finally:
-        backend.exit_late_layer_tail(saved, forward_batch)
-        backend.prefill_graph_replay_batch = None
 
 
 bcg_tail_layers_in_prefill_graph = eager_on_graph(True)(_tail_layers_in_prefill_graph)
